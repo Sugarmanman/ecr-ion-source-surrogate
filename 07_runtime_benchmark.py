@@ -1,0 +1,22 @@
+{
+  "source_dataset": "/mnt/data/ecr-ion-source-surrogate-github/ECR_PINN_Project/data/dataset.csv",
+  "original_rows": 2000,
+  "clean_rows": 2000,
+  "removed_rows": 0,
+  "train_rows": 1400,
+  "validation_rows": 300,
+  "test_rows": 300,
+  "split_ratio": "70:15:15",
+  "random_seed": 42,
+  "P_mw_min_W": 1.0293399683730775,
+  "P_mw_max_W": 199.9789286697351,
+  "p_min_Pa": 0.0001000995363245,
+  "p_max_Pa": 0.0099828343897623,
+  "ne_min": 110152896.80236892,
+  "ne_max": 74431000000.00002,
+  "ne_unique_count": 1597,
+  "Te_min_eV": 1.0052229348901065,
+  "Te_max_eV": 14.996975539613,
+  "fHp_min": 0.15469307004370944,
+  "fHp_max": 0.28610276532128665
+}

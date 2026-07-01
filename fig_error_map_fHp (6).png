@@ -1,0 +1,3 @@
+# Figures directory
+
+This directory contains figures used in the revised manuscript. The empty BO/random convergence figure from an earlier draft is intentionally not included; the BO/random comparison is reported numerically in `results/metrics_optimization_comparison.csv` and Table 8 of the manuscript.

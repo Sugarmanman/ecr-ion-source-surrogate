@@ -1,0 +1,82 @@
+import matplotlib
+matplotlib.rcParams['text.usetex'] = False  # 不要求安装LaTeX，使用matplotlib内置数学渲染
+import matplotlib.pyplot as plt
+from matplotlib.patches import FancyBboxPatch
+
+def create_framework_diagram():
+    fig, ax = plt.subplots(1, 1, figsize=(14, 7))
+    ax.set_xlim(0, 14); ax.set_ylim(0, 7); ax.axis('off')
+
+    # Title
+    ax.text(7, 6.6, 'PINN-driven Virtual Digital Twin for ECR Ion Source', 
+            ha='center', fontsize=15, fontweight='bold')
+
+    # Input box
+    box1 = FancyBboxPatch((0.3, 4.2), 2.5, 1.4, boxstyle='round,pad=0.1', 
+                          facecolor='#d6eaf8', edgecolor='#2471a3', linewidth=2)
+    ax.add_patch(box1)
+    ax.text(1.55, 5.2, 'Input Parameters', ha='center', fontsize=12, fontweight='bold', color='#1a5276')
+    ax.text(1.55, 4.85, 'Microwave Power (P_mw)', ha='center', fontsize=10)
+    ax.text(1.55, 4.55, 'Gas Pressure (p)', ha='center', fontsize=10)
+    ax.text(1.55, 4.3, '[200-2000 W, 1e-4-1e-2 Pa]', ha='center', fontsize=9, style='italic')
+
+    # PINN box
+    box2 = FancyBboxPatch((3.8, 4.0), 3.0, 1.8, boxstyle='round,pad=0.1', 
+                          facecolor='#fdebd0', edgecolor='#b9770e', linewidth=2)
+    ax.add_patch(box2)
+    ax.text(5.3, 5.45, 'PINN Surrogate Model', ha='center', fontsize=12, fontweight='bold', color='#7d6608')
+    ax.text(5.3, 5.1, '4 hidden layers x 128 neurons', ha='center', fontsize=9)
+    ax.text(5.3, 4.85, 'Tanh activation', ha='center', fontsize=9)
+    ax.text(5.3, 4.6, 'Loss = L_data + lambda * L_phys', ha='center', fontsize=9)
+    ax.text(5.3, 4.35, 'Log-transform + Robust scaling', ha='center', fontsize=9)
+    ax.text(5.3, 4.1, 'Adam optimizer, 5000 epochs', ha='center', fontsize=9)
+
+    # Output box
+    box3 = FancyBboxPatch((7.8, 4.2), 2.5, 1.4, boxstyle='round,pad=0.1', 
+                          facecolor='#d5f5e3', edgecolor='#1e8449', linewidth=2)
+    ax.add_patch(box3)
+    ax.text(9.05, 5.2, 'Output Plasma State', ha='center', fontsize=12, fontweight='bold', color='#145a32')
+    ax.text(9.05, 4.85, 'ne, nH+, nH2+, nH3+', ha='center', fontsize=10)
+    ax.text(9.05, 4.55, 'Te (electron temperature)', ha='center', fontsize=10)
+    ax.text(9.05, 4.3, 'Proton fraction f_H+', ha='center', fontsize=10)
+
+    # Physics constraint box
+    box4 = FancyBboxPatch((3.0, 1.8), 7.0, 1.6, boxstyle='round,pad=0.1', 
+                          facecolor='#fadbd8', edgecolor='#922b21', linewidth=2, linestyle='--')
+    ax.add_patch(box4)
+    ax.text(6.5, 3.1, 'Physics Constraint (Ionization Balance)', ha='center', 
+            fontsize=12, fontweight='bold', color='#922b21')
+    ax.text(6.5, 2.6, r'($\alpha_{\rm iz,H} + \alpha_{\rm iz,H_2})\, n_0 = u_B / L$', 
+        ha='center', fontsize=12)
+    ax.text(6.5, 2.15, 'Electron production rate = Ambipolar diffusion loss rate', ha='center', 
+            fontsize=10, style='italic')
+
+    # Bayesian opt box
+    box5 = FancyBboxPatch((11.0, 1.8), 2.5, 1.6, boxstyle='round,pad=0.1', 
+                          facecolor='#e8daef', edgecolor='#6c3483', linewidth=2)
+    ax.add_patch(box5)
+    ax.text(12.25, 3.1, 'Bayesian', ha='center', fontsize=11, fontweight='bold')
+    ax.text(12.25, 2.85, 'Optimization', ha='center', fontsize=11, fontweight='bold')
+    ax.text(12.25, 2.5, 'Maximize f_H+', ha='center', fontsize=10)
+    ax.text(12.25, 2.15, '100 iterations', ha='center', fontsize=9, style='italic')
+
+    # Arrows
+    ax.annotate('', xy=(3.8, 4.9), xytext=(2.8, 4.9), arrowprops=dict(arrowstyle='->', color='#2c3e50', lw=2.5))
+    ax.annotate('', xy=(7.8, 4.9), xytext=(6.8, 4.9), arrowprops=dict(arrowstyle='->', color='#2c3e50', lw=2.5))
+    ax.annotate('', xy=(7.8, 4.2), xytext=(12.0, 2.6), 
+                arrowprops=dict(arrowstyle='->', color='#7d3c98', lw=1.5, linestyle='dashed', connectionstyle='arc3,rad=0.4'))
+    ax.annotate('', xy=(3.0, 2.6), xytext=(5.3, 5.5), 
+                arrowprops=dict(arrowstyle='->', color='#c0392b', lw=1.5, linestyle='dashed', connectionstyle='arc3,rad=-0.4'))
+
+    # Feature labels
+    ax.text(6.5, 0.8, 'Real-time prediction (ms) | Physics-consistent | Self-optimizing', 
+            ha='center', fontsize=12, fontweight='bold', color='#34495e',
+            bbox=dict(boxstyle='round,pad=0.3', facecolor='#ebf5fb', edgecolor='#5dade2', linewidth=1.5))
+
+    plt.tight_layout()
+    plt.savefig('figure1.pdf', dpi=300, bbox_inches='tight')
+    plt.savefig('figure1.png', dpi=300, bbox_inches='tight')
+    print('Figure 1 saved as figure1.pdf and figure1.png')
+
+if __name__ == '__main__':
+    create_framework_diagram()

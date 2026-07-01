@@ -1,0 +1,315 @@
+﻿from pathlib import Path
+import json, time, warnings
+warnings.filterwarnings('ignore')
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.multioutput import MultiOutputRegressor
+
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+
+torch.set_num_threads(1)
+
+ROOT = Path(__file__).resolve().parents[1]
+RESULTS = ROOT / 'results'
+FIGS = ROOT / 'figures'
+SCRIPTS = ROOT / 'scripts'
+for d in [RESULTS, FIGS, SCRIPTS]: d.mkdir(parents=True, exist_ok=True)
+
+DATA_PATH = RESULTS / 'dataset_global_clean.csv'
+DF = pd.read_csv(DATA_PATH)
+
+ETA = 0.1
+EPOCHS = 1000
+HIDDEN = 128
+LAYERS = 4
+BATCH_SIZE = 128
+VAL_RATIO = 0.15
+GLOBAL_SEED = 42
+
+# Utility functions
+
+def make_xy(df):
+    X = np.column_stack([df['P_mw'].values, np.log10(df['p'].values)]).astype(np.float32)
+    y = np.column_stack([
+        np.log10(df['ne'].values),
+        np.log10(df['nHp'].values),
+        np.log10(df['nH2p'].values),
+        np.log10(df['nH3p'].values),
+        df['Te'].values,
+    ]).astype(np.float32)
+    return X, y
+
+
+def y_to_phys(y):
+    y = np.asarray(y)
+    out = np.zeros_like(y, dtype=np.float64)
+    out[:, :4] = np.power(10.0, y[:, :4])
+    out[:, 4] = y[:, 4]
+    return out
+
+
+def compute_residuals_np(y_phys, X_raw):
+    ne = np.maximum(y_phys[:,0], 1e-30)
+    nHp = np.maximum(y_phys[:,1], 1e-30)
+    nH2p = np.maximum(y_phys[:,2], 1e-30)
+    nH3p = np.maximum(y_phys[:,3], 1e-30)
+    Te = np.clip(y_phys[:,4], 0.1, 50.0)
+    p_gas = np.power(10.0, X_raw[:,1])
+
+    e_c = 1.602e-19
+    m_i = 1.67e-27
+    kB = 1.38e-23
+    T_gas = 400.0
+    D = 0.05
+    L = 5.0
+
+    u_B = np.sqrt(2 * Te * e_c / m_i) * 100.0
+    alpha_iz_H = 2.0e-8 * np.sqrt(Te) * np.exp(-13.6/Te) / (1.0 + Te/13.6)
+    alpha_iz_H2 = 3.0e-8 * np.sqrt(Te) * np.exp(-15.4/Te) / (1.0 + Te/15.4)
+    n_gas = p_gas / (kB * T_gas) * 1e-6
+    nH2 = n_gas * (1.0 - D)
+    ionization_rate = (alpha_iz_H + alpha_iz_H2) * nH2
+    loss_rate = u_B / L
+    R_ion = (ionization_rate - loss_rate) / (loss_rate + 1e-10)
+
+    R_qn = (ne - (nHp + nH2p + nH3p)) / (ne + 1e-30)
+    return R_ion, R_qn
+
+
+def compute_metrics(y_true, y_pred, X_raw):
+    yt = y_to_phys(y_true); yp = y_to_phys(y_pred)
+    f_true = yt[:,1] / np.maximum(yt[:,1]+yt[:,2]+yt[:,3], 1e-30)
+    f_pred = yp[:,1] / np.maximum(yp[:,1]+yp[:,2]+yp[:,3], 1e-30)
+    R_ion, R_qn = compute_residuals_np(yp, X_raw)
+    out = {
+        'n_test': len(y_true),
+        'log_ne_RMSE': float(np.sqrt(mean_squared_error(y_true[:,0], y_pred[:,0]))),
+        'Te_RMSE_eV': float(np.sqrt(mean_squared_error(y_true[:,4], y_pred[:,4]))),
+        'fHp_MAE_fraction': float(mean_absolute_error(f_true, f_pred)),
+        'fHp_MAE_percentage_points': float(mean_absolute_error(f_true, f_pred)*100),
+        'fHp_RMSE_percentage_points': float(np.sqrt(mean_squared_error(f_true, f_pred))*100),
+        'fHp_relative_error_percent': float(np.mean(np.abs(f_pred-f_true)/np.maximum(np.abs(f_true),1e-30))*100),
+        'fHp_R2': float(r2_score(f_true, f_pred)) if len(np.unique(f_true))>1 else np.nan,
+        'ionization_residual_MSE': float(np.mean(R_ion**2)),
+        'quasi_neutrality_residual_MSE': float(np.mean(R_qn**2)),
+        'quasi_neutrality_abs_mean': float(np.mean(np.abs(R_qn))),
+    }
+    return out, f_true, f_pred, R_ion, R_qn
+
+class MLP(nn.Module):
+    def __init__(self, input_dim=2, output_dim=5, hidden=HIDDEN, layers=LAYERS):
+        super().__init__()
+        mods=[]; d=input_dim
+        for _ in range(layers):
+            mods += [nn.Linear(d, hidden), nn.Tanh()]
+            d=hidden
+        mods.append(nn.Linear(d, output_dim))
+        self.net=nn.Sequential(*mods)
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_normal_(m.weight); nn.init.zeros_(m.bias)
+    def forward(self,x): return self.net(x)
+
+
+def torch_residuals(y_scaled_pred, X_scaled, x_scaler, y_scaler):
+    device=y_scaled_pred.device
+    y_mean=torch.tensor(y_scaler.mean_, dtype=torch.float32, device=device)
+    y_scale=torch.tensor(y_scaler.scale_, dtype=torch.float32, device=device)
+    x_mean=torch.tensor(x_scaler.mean_, dtype=torch.float32, device=device)
+    x_scale=torch.tensor(x_scaler.scale_, dtype=torch.float32, device=device)
+    y=y_scaled_pred*y_scale+y_mean
+    X_raw=X_scaled*x_scale+x_mean
+    p_gas=torch.pow(torch.tensor(10.0, device=device), X_raw[:,1])
+    ne=torch.clamp(torch.pow(torch.tensor(10.0, device=device), y[:,0]), min=1e-30)
+    nHp=torch.clamp(torch.pow(torch.tensor(10.0, device=device), y[:,1]), min=1e-30)
+    nH2p=torch.clamp(torch.pow(torch.tensor(10.0, device=device), y[:,2]), min=1e-30)
+    nH3p=torch.clamp(torch.pow(torch.tensor(10.0, device=device), y[:,3]), min=1e-30)
+    Te=torch.clamp(y[:,4], min=0.1, max=50.0)
+    e_c=1.602e-19; m_i=1.67e-27; kB=1.38e-23; T_gas=400.0; D=0.05; L=5.0
+    u_B=torch.sqrt(2*Te*e_c/m_i)*100.0
+    alpha_iz_H=2.0e-8*torch.sqrt(Te)*torch.exp(-13.6/Te)/(1.0+Te/13.6)
+    alpha_iz_H2=3.0e-8*torch.sqrt(Te)*torch.exp(-15.4/Te)/(1.0+Te/15.4)
+    n_gas=p_gas / (kB * T_gas) * 1e-6
+    nH2=n_gas*(1.0-D)
+    ionization_rate=(alpha_iz_H+alpha_iz_H2)*nH2
+    loss_rate=u_B/L
+    R_ion=(ionization_rate-loss_rate)/(loss_rate+1e-10)
+    R_qn=(ne-(nHp+nH2p+nH3p))/(ne+1e-30)
+    return torch.mean(R_ion**2), torch.mean(R_qn**2)
+
+
+def fit_nn_predict(train_df, val_df, test_df, lambda_phys=0.0, seed=42):
+    np.random.seed(seed); torch.manual_seed(seed)
+    X_train,y_train=make_xy(train_df); X_val,y_val=make_xy(val_df); X_test,y_test=make_xy(test_df)
+    x_scaler=StandardScaler().fit(X_train); y_scaler=StandardScaler().fit(y_train)
+    Xtr=x_scaler.transform(X_train).astype(np.float32); ytr=y_scaler.transform(y_train).astype(np.float32)
+    Xva=x_scaler.transform(X_val).astype(np.float32); yva=y_scaler.transform(y_val).astype(np.float32)
+    Xte=x_scaler.transform(X_test).astype(np.float32)
+    device=torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model=MLP().to(device)
+    opt=torch.optim.Adam(model.parameters(), lr=1e-3)
+    sch=torch.optim.lr_scheduler.StepLR(opt, step_size=max(EPOCHS//2,1), gamma=0.5)
+    loader=DataLoader(TensorDataset(torch.tensor(Xtr), torch.tensor(ytr)), batch_size=BATCH_SIZE, shuffle=True)
+    Xva_t=torch.tensor(Xva, device=device); yva_t=torch.tensor(yva, device=device)
+    best=float('inf'); best_state=None
+    t0=time.time()
+    for ep in range(EPOCHS):
+        model.train()
+        for xb,yb in loader:
+            xb=xb.to(device); yb=yb.to(device)
+            pred=model(xb)
+            data_loss=torch.mean((pred-yb)**2)
+            if lambda_phys>0:
+                li,lq=torch_residuals(pred, xb, x_scaler, y_scaler)
+                loss=data_loss+lambda_phys*(li+ETA*lq)
+            else:
+                loss=data_loss
+            opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(),0.5); opt.step()
+        sch.step()
+        model.eval()
+        with torch.no_grad(): val_loss=torch.mean((model(Xva_t)-yva_t)**2).item()
+        if val_loss<best:
+            best=val_loss; best_state={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
+    runtime=time.time()-t0
+    model.load_state_dict(best_state); model.eval()
+    with torch.no_grad(): pred_s=model(torch.tensor(Xte, dtype=torch.float32, device=device)).cpu().numpy()
+    pred_y=y_scaler.inverse_transform(pred_s)
+    return y_test, pred_y, X_test, runtime, best, model, x_scaler, y_scaler
+
+
+def fit_sklearn_predict(train_df, test_df, model_name):
+    X_train,y_train=make_xy(train_df); X_test,y_test=make_xy(test_df)
+    x_scaler=StandardScaler().fit(X_train); y_scaler=StandardScaler().fit(y_train)
+    Xtr=x_scaler.transform(X_train); Xte=x_scaler.transform(X_test)
+    ytr=y_scaler.transform(y_train)
+    if model_name=='RandomForest':
+        model=RandomForestRegressor(n_estimators=200, random_state=GLOBAL_SEED, n_jobs=-1, min_samples_leaf=2)
+    elif model_name=='GradientBoosting':
+        model=MultiOutputRegressor(GradientBoostingRegressor(random_state=GLOBAL_SEED, n_estimators=200, max_depth=3))
+    else:
+        raise ValueError(model_name)
+    t0=time.time(); model.fit(Xtr,ytr); runtime=time.time()-t0
+    pred_s=model.predict(Xte); pred_y=y_scaler.inverse_transform(pred_s)
+    return y_test, pred_y, X_test, runtime
+
+# Define holdouts
+q = {
+    'p10': DF['p'].quantile(0.10), 'p90': DF['p'].quantile(0.90),
+    'P10': DF['P_mw'].quantile(0.10), 'P90': DF['P_mw'].quantile(0.90)
+}
+conditions = {
+    'low_pressure_holdout': DF['p'] <= q['p10'],
+    'high_pressure_holdout': DF['p'] >= q['p90'],
+    'high_power_holdout': DF['P_mw'] >= q['P90'],
+    'boundary_holdout': (DF['p'] <= q['p10']) | (DF['p'] >= q['p90']) | (DF['P_mw'] <= q['P10']) | (DF['P_mw'] >= q['P90']),
+}
+
+metrics_rows=[]; pred_rows=[]
+for case, mask in conditions.items():
+    test_df = DF[mask].copy().reset_index(drop=True)
+    pool = DF[~mask].copy().reset_index(drop=True)
+    train_df, val_df = train_test_split(pool, test_size=VAL_RATIO, random_state=GLOBAL_SEED, shuffle=True)
+    for model_name in ['RandomForest','GradientBoosting']:
+        y_true,y_pred,X_raw,runtime=fit_sklearn_predict(train_df, test_df, model_name)
+        m, f_true, f_pred, R_ion, R_qn = compute_metrics(y_true,y_pred,X_raw)
+        m.update({'case':case,'model':model_name,'n_train':len(train_df),'n_val':len(val_df),'train_time_s':runtime,'val_loss':np.nan})
+        metrics_rows.append(m)
+    for model_name, lam in [('DataOnly_NN',0.0),('PhysicsRegularized_NN_lambda1e-4',1e-4)]:
+        y_true,y_pred,X_raw,runtime,best,_,_,_=fit_nn_predict(train_df,val_df,test_df,lambda_phys=lam,seed=GLOBAL_SEED)
+        m, f_true, f_pred, R_ion, R_qn = compute_metrics(y_true,y_pred,X_raw)
+        m.update({'case':case,'model':model_name,'n_train':len(train_df),'n_val':len(val_df),'train_time_s':runtime,'val_loss':best})
+        metrics_rows.append(m)
+        tmp = pd.DataFrame({'case':case,'model':model_name,'P_mw':test_df['P_mw'].values,'p':test_df['p'].values,'fHp_true':f_true,'fHp_pred':f_pred,'fHp_abs_error':np.abs(f_pred-f_true),'qn_residual':R_qn})
+        pred_rows.append(tmp)
+
+metrics = pd.DataFrame(metrics_rows)
+metrics.to_csv(RESULTS/'metrics_holdout.csv', index=False)
+if pred_rows:
+    pd.concat(pred_rows, ignore_index=True).to_csv(RESULTS/'holdout_predictions.csv', index=False)
+
+# Error map model trained on original train/val set from step1 and evaluated over whole dataset
+train0=pd.read_csv(RESULTS / 'train_set.csv')
+val0=pd.read_csv(RESULTS / 'val_set.csv')
+# evaluate on full df
+y_true,y_pred,X_raw,runtime,best,model,x_scaler,y_scaler=fit_nn_predict(train0,val0,DF,lambda_phys=1e-4,seed=GLOBAL_SEED)
+m_all, f_true_all, f_pred_all, R_ion_all, R_qn_all=compute_metrics(y_true,y_pred,X_raw)
+map_df=DF[['P_mw','p']].copy()
+map_df['fHp_true']=f_true_all; map_df['fHp_pred']=f_pred_all
+map_df['fHp_abs_error_percentage_points']=np.abs(f_pred_all-f_true_all)*100
+map_df['fHp_relative_error_percent']=np.abs(f_pred_all-f_true_all)/np.maximum(np.abs(f_true_all),1e-30)*100
+map_df['qn_residual']=R_qn_all
+map_df['ionization_residual']=R_ion_all
+map_df.to_csv(RESULTS/'error_map_data.csv', index=False)
+with open(RESULTS/'error_map_summary.json','w') as f: json.dump(m_all, f, indent=2)
+
+# Plot holdout errors
+plt.figure(figsize=(9,5.2))
+plot_df=metrics.copy()
+order=['low_pressure_holdout','high_pressure_holdout','high_power_holdout','boundary_holdout']
+models=['RandomForest','GradientBoosting','DataOnly_NN','PhysicsRegularized_NN_lambda1e-4']
+barw=0.18
+x=np.arange(len(order))
+for i,model_name in enumerate(models):
+    vals=[]
+    for case in order:
+        row=plot_df[(plot_df['case']==case)&(plot_df['model']==model_name)]
+        vals.append(row['fHp_MAE_percentage_points'].iloc[0] if len(row) else np.nan)
+    plt.bar(x+(i-1.5)*barw, vals, width=barw, label=model_name)
+plt.xticks(x, ['low-p','high-p','high-power','boundary'], rotation=0)
+plt.ylabel('fH+ MAE (percentage points)')
+plt.xlabel('Hold-out region')
+plt.legend(fontsize=8)
+plt.tight_layout()
+plt.savefig(FIGS/'fig_holdout_errors.png', dpi=220)
+plt.close()
+
+# Plot error map fHp
+plt.figure(figsize=(7.2,5.4))
+sc=plt.scatter(map_df['P_mw'], map_df['p'], c=map_df['fHp_abs_error_percentage_points'], s=18)
+plt.yscale('log')
+plt.xlabel('Microwave power Pmw (W)')
+plt.ylabel('Gas pressure p (Pa)')
+cbar=plt.colorbar(sc); cbar.set_label('Absolute fH+ error (percentage points)')
+plt.tight_layout()
+plt.savefig(FIGS/'fig_error_map_fHp.png', dpi=220)
+plt.close()
+
+# Plot qn residual map
+plt.figure(figsize=(7.2,5.4))
+sc=plt.scatter(map_df['P_mw'], map_df['p'], c=np.abs(map_df['qn_residual']), s=18)
+plt.yscale('log')
+plt.xlabel('Microwave power Pmw (W)')
+plt.ylabel('Gas pressure p (Pa)')
+cbar=plt.colorbar(sc); cbar.set_label('|quasi-neutrality residual|')
+plt.tight_layout()
+plt.savefig(FIGS/'fig_residual_map_qn.png', dpi=220)
+plt.close()
+
+# Summary markdown
+summary_lines=[]
+summary_lines.append('# Step 5 hold-out-region evaluation and error maps\n')
+summary_lines.append('## Hold-out definitions\n')
+summary_lines.append(f"- low-pressure hold-out: p <= {q['p10']:.4e} Pa\n")
+summary_lines.append(f"- high-pressure hold-out: p >= {q['p90']:.4e} Pa\n")
+summary_lines.append(f"- high-power hold-out: Pmw >= {q['P90']:.2f} W\n")
+summary_lines.append(f"- boundary hold-out: outer 10% regions in p or Pmw\n")
+summary_lines.append('\n## Main numerical summary\n')
+summary_lines.append(metrics[['case','model','n_test','fHp_MAE_percentage_points','fHp_R2','quasi_neutrality_residual_MSE']].to_markdown(index=False))
+summary_lines.append('\n\n## Recommended manuscript wording\n')
+summary_lines.append('The hold-out tests show that the surrogate is most reliable for interpolation within the sampled parameter domain. Larger errors appear in boundary or excluded regions, especially when the high-power region is held out. Therefore, extrapolative use of the surrogate should be treated cautiously. These results are now reported as hold-out-region tests rather than as proof of general physical extrapolation.\n')
+(RESULTS/'step5_holdout_summary.md').write_text('\n'.join(summary_lines), encoding='utf-8')
+
+# metadata
+meta={'epochs':EPOCHS,'hidden':HIDDEN,'layers':LAYERS,'batch_size':BATCH_SIZE,'validation_ratio_for_holdout_training_pool':VAL_RATIO,'global_seed':GLOBAL_SEED,'quantiles':q,'note':'Local manuscript run. Increase epochs to 3000--5000 if runtime permits.'}
+with open(RESULTS/'holdout_metadata.json','w') as f: json.dump(meta, f, indent=2)
+
+print(metrics[['case','model','n_test','fHp_MAE_percentage_points','fHp_R2','quasi_neutrality_residual_MSE']].to_string(index=False))
+

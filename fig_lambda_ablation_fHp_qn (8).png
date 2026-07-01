@@ -1,0 +1,559 @@
+\documentclass{iopjournal}
+
+\usepackage{amsmath}
+\usepackage{placeins}
+
+\begin{document}
+
+\articletype{Paper}
+
+\title{Physics-regularized neural-network surrogate modeling and Bayesian optimization for a 2.45~GHz ECR ion-source global model}
+
+\author{Tang Xue$^{1,*}$\orcid{0009-0009-6084-9544}}
+
+\affil{$^1$College of Energy, Xiamen University, Xiamen 361102, People's Republic of China}
+
+\affil{$^*$Author to whom any correspondence should be addressed.}
+
+\email{xuetang@stu.xmu.edu.cn}
+
+\keywords{physics-regularized neural network, electron cyclotron resonance ion source, global model, surrogate model, Bayesian optimization, proton fraction}
+
+\begin{abstract}
+A physics-regularized neural-network surrogate is developed for a synthetic 0D global model of a 2.45~GHz electron cyclotron resonance (ECR) hydrogen ion source. To construct a parameter-dependent dataset, the electron density is estimated using an absorbed-power-balance formulation with an effective absorbed-power coefficient $\eta_{\rm abs}=0.03$ and the 2.45~GHz cutoff density. This treatment gives an electron-density range of $1.10\times10^8$--$7.44\times10^{10}$~cm$^{-3}$ over $P_{\rm mw}=1$--200~W and $p=10^{-4}$--$10^{-2}$~Pa. A four-layer neural-network surrogate is trained to map microwave power and gas pressure to the electron density, electron temperature, and hydrogen ion densities. The loss function combines a data-fitting term with weak residual penalties for ionization balance and quasi-neutrality. A $\lambda_{\rm phys}$ ablation study shows that $\lambda_{\rm phys}=10^{-4}$ gives the lowest H$^+$-fraction mean absolute error of 0.0772 percentage points, with only a marginal difference from the data-only neural network. In random interpolation tests, support vector regression and random forest achieve slightly lower H$^+$-fraction errors than the neural-network surrogates, while the neural networks remain competitive and provide a differentiable, batch-efficient surrogate. Sparse-data and holdout tests indicate that physics regularization mainly acts as a weak stabilizing constraint. Surrogate-assisted Bayesian optimization identifies high-H$^+$ operating regions, and the resulting candidates are further checked using the reference 0D global model. The best global-model value in the scanned grid is obtained near $P_{\rm mw}=15.1$~W and $p=10^{-2}$~Pa, with $f_{\rm H^+}=28.67\%$. Runtime benchmarking shows that single-point neural-network inference is slower than the lightweight Python global-model solver, whereas batched inference gives approximately 28--35$\times$ acceleration. The results clarify the applicability and limitations of neural-network surrogates for rapid scanning and optimization of 0D ECR ion-source global models.
+\end{abstract}
+
+\section{Introduction}
+
+Electron cyclotron resonance (ECR) ion sources are widely used for producing proton and hydrogen molecular ion beams in particle accelerators, neutron-source systems, and materials-processing platforms~\cite{Gobin2002,Celona2000}. The relative fractions of H$^+$, H$_2^+$, and H$_3^+$ are sensitive to microwave power, gas pressure, wall conditions, and magnetic confinement. Experimental studies have shown that the proton fraction can be strongly affected by chamber materials: in a stainless-steel chamber, a typical proton fraction of approximately 60\% was obtained, whereas the introduction of Al+BN liners as secondary-electron emitters raised the proton fraction to 83\%--93\%~\cite{Kewlani2024}. Peng \textit{et al.}~\cite{Peng2019} further demonstrated that H$^+$-, H$_2^+$-, or H$_3^+$-dominated beams can be selectively produced from a 2.45~GHz permanent-magnet ECR ion source by adjusting operating parameters. These results motivate efficient modeling and optimization tools for ion-fraction control.
+
+Global, or volume-averaged, models provide a computationally efficient description of the coupled particle and power balances in low-temperature ion-source plasmas~\cite{Wu2020,Roychowdhury2017}. Choe \textit{et al.}~\cite{Choe2024} recently modeled the hydrogen plasma bulk in a 2.45~GHz ECR ion source using a global model including volume and surface collision processes. Such 0D models are not a substitute for spatially resolved simulations or experiments, but they are useful for rapid trend analysis and for generating internally consistent datasets for surrogate modeling.
+
+Machine-learning surrogate models have become increasingly common in plasma modeling and optimization. Physics-informed neural networks (PINNs)~\cite{Raissi2019} and related physics-regularized models have been applied to the Boltzmann equation~\cite{Kawaguchi2020,Wu2023}, low-temperature discharge modeling~\cite{Zhong2022,Kwon2024,Fang2024}, inverse plasma problems~\cite{Li2025}, and accelerated field solvers~\cite{Bao2025}. These studies show that physical residuals can be incorporated into neural-network training, but the effectiveness of the physical penalty depends on the model, the residual definition, the data source, and the training protocol. In global ion-source models, the output variables span several orders of magnitude, and the ion densities are constrained by both chemical kinetics and quasi-neutrality. These features make the problem suitable for testing whether weak physics regularization improves a neural-network surrogate of a 0D model.
+
+The objective of this work is to construct and evaluate a physics-regularized neural-network surrogate for a 2.45~GHz ECR hydrogen-ion-source global model. The study focuses on four questions: (i) how to generate a synthetic dataset with a parameter-dependent electron density using an absorbed-power-balance formulation, (ii) whether weak physics regularization improves the neural-network surrogate relative to a data-only network, (iii) how the neural-network surrogate compares with conventional regressors under random, sparse-data, and holdout tests, and (iv) whether surrogate-assisted Bayesian optimization can identify high-H$^+$ regions that remain valid when re-evaluated by the reference global model.
+
+\section{Physical model and dataset generation}
+
+\subsection{Hydrogen ECR ion-source global model}
+
+This study adopts the 2.45~GHz ECR hydrogen-ion-source global-model framework developed by Wu \textit{et al.}~\cite{Wu2020}. The model was originally established for the PMECR II device with a stainless-steel discharge chamber of dimensions $\varnothing 64$~mm $\times$ 50~mm. It considers electrons (e), hydrogen atoms (H), hydrogen molecules (H$_2$), and three positive ions (H$^+$, H$_2^+$, and H$_3^+$). The major collisional and surface reactions used in the present implementation are listed in Table~\ref{tab:reactions}.
+
+\begin{table}
+\caption{Main reactions and rate coefficients in the hydrogen global model~\cite{Wu2020}.}
+\centering
+\begin{tabular}{c l l l}
+\hline
+No. & Reaction & Type & Rate coefficient (cm$^3$/s) \\
+\hline
+1  & e + H$_2$ $\rightarrow$ 2H + e            & Dissociation          & $1.0\times10^{-8}\,\exp(-8.8/T_e)$ \\
+2  & H + H + wall $\rightarrow$ H$_2$ + wall  & Wall recombination    & $\alpha_2 = [\Lambda_0^2/D_{\rm eff} + 2V(2-\gamma)/A\bar{\nu}\gamma]^{-1}$ \\
+3  & e + H $\rightarrow$ H$^+$ + 2e           & H ionization          & $2.0\times10^{-8}\,T_e^{0.5}\,\exp(-13.6/T_e)/(1+T_e/13.6)$ \\
+4  & e + H$_2$ $\rightarrow$ H$^+$ + H + e     & Dissociative excitation & $1.0\times10^{-8}\,\exp(-15.4/T_e)$ \\
+5  & e + H$_2$ $\rightarrow$ H$_2^+$ + 2e       & Molecular ionization  & $3.0\times10^{-8}\,T_e^{0.5}\,\exp(-15.4/T_e)/(1+T_e/15.4)$ \\
+6  & e + H$_2^+$ $\rightarrow$ H$^+$ + H        & Dissociative recombination & $5.0\times10^{-8}\,(0.1/T_e)^{0.5}$ \\
+7  & H$_2^+$ + H$_2$ $\rightarrow$ H$_3^+$ + H   & Ion--molecule reaction & $2.1\times10^{-9}$ \\
+8  & e + H$_3^+$ $\rightarrow$ 2H + H$^+$ + e   & Dissociative excitation & $1.0\times10^{-8}\,\exp(-10.0/T_e)$ \\
+9  & e + H$_3^+$ $\rightarrow$ 3H               & Dissociative recombination & $5.0\times10^{-8}\,(0.1/T_e)^{0.5}$ \\
+10 & e + H$_2$ $\rightarrow$ H$^+$ + H + 2e     & Dissociative ionization & $1.0\times10^{-10}\,\exp(-17.0/T_e)$ \\
+11 & e + H$_2$ $\rightarrow$ 2H$^+$ + 2e        & Dissociative ionization & $1.0\times10^{-11}\,\exp(-30.0/T_e)$ \\
+12 & e + H$_2^+$ $\rightarrow$ H$^+$ + H$^+$ + e & Dissociative excitation & $1.0\times10^{-9}\,\exp(-15.0/T_e)$ \\
+\hline
+\end{tabular}
+\label{tab:reactions}
+\end{table}
+
+The electron temperature $T_e$ is calculated from the empirical $T_e$--$p$ relation reported in Ref.~\cite{Wu2020}, and the dissociation degree is evaluated from the power--pressure fitting formula in the same model. The neutral-gas density is computed from the ideal-gas relation,
+\begin{equation}
+n_0 = \frac{p}{k_{\rm B}T_{\rm g}}\times 10^{-6},
+\end{equation}
+where $p$ is in Pa, $T_{\rm g}$ is the gas temperature in K, and the factor $10^{-6}$ converts m$^{-3}$ to cm$^{-3}$. The ion densities are obtained from the steady-state heavy-particle balance equations, including volume reactions, surface recombination, ambipolar diffusion loss, and quasi-neutrality. The extracted ion fractions are corrected using the Child--Langmuir current limitation following Ref.~\cite{Wu2020}.
+
+\subsection{Absorbed-power-balance estimate for electron density}
+
+A key issue in constructing the surrogate dataset is the electron-density formulation. If the electron density is directly limited by the 2.45~GHz cutoff over a broad part of the parameter space, its dependence on operating conditions can be obscured. To avoid this degeneracy, the present dataset uses an absorbed-power-balance estimate,
+\begin{equation}
+P_{\rm abs} = \eta_{\rm abs} P_{\rm mw},
+\end{equation}
+where $\eta_{\rm abs}=0.03$ is an effective absorbed-power coefficient. This coefficient is an effective modeling parameter rather than a directly measured microwave-coupling efficiency. It represents the combined effective influence of reflection, cavity loss, plasma absorption, and other unmodeled power-transfer effects in the reduced 0D description.
+
+The raw electron density is estimated by balancing the absorbed power density against the total electron energy-loss rate,
+\begin{equation}
+n_{e,{\rm raw}} =
+\frac{P_{\rm abs}/V}{\mathcal{P}_{e}(T_e,n_{\rm H},n_{\rm H_2})},
+\end{equation}
+where $V$ is the chamber volume and $\mathcal{P}_{e}$ represents the effective power loss per electron, including neutral inelastic loss channels and wall-loss contributions. The final electron density is limited by the microwave cutoff density,
+\begin{equation}
+n_e = \min(n_{e,{\rm raw}}, n_{\rm c}),
+\end{equation}
+\begin{equation}
+n_{\rm c} = 1.24\times10^{10} f_{\rm GHz}^{2}\ {\rm cm}^{-3}.
+\end{equation}
+For $f=2.45$~GHz, this gives
+\begin{equation}
+n_{\rm c}=7.44\times10^{10}\ {\rm cm}^{-3}.
+\end{equation}
+This formulation restores a parameter-dependent electron density while retaining the physical cutoff imposed by the microwave frequency.
+
+\subsection{Dataset construction}
+
+The input space considered in this study is
+\begin{equation}
+P_{\rm mw}\in[1,200]\ {\rm W}, \qquad p\in[10^{-4},10^{-2}]\ {\rm Pa}.
+\end{equation}
+A Latin-hypercube design is used to generate 2000 steady-state global-model solutions. Each sample maps the operating parameters $[P_{\rm mw},p]$ to the plasma state
+\begin{equation}
+\mathbf{y}=[n_e,n_{\rm H^+},n_{\rm H_2^+},n_{\rm H_3^+},T_e].
+\end{equation}
+The H$^+$ fraction is calculated as
+\begin{equation}
+f_{\rm H^+}=
+\frac{n_{\rm H^+}}{n_{\rm H^+}+n_{\rm H_2^+}+n_{\rm H_3^+}}.
+\end{equation}
+The dataset is split into training, validation, and test sets with a 70:15:15 ratio using a fixed random seed of 42. Table~\ref{tab:dataset} summarizes the final dataset.
+
+\begin{table}
+\caption{Final dataset range after the absorbed-power-balance correction.}
+\centering
+\begin{tabular}{l c}
+\hline
+Quantity & Value \\
+\hline
+Total samples & 2000 \\
+Training / validation / test samples & 1400 / 300 / 300 \\
+Microwave power range & 1.03--199.98~W \\
+Gas pressure range & $1.00\times10^{-4}$--$9.98\times10^{-3}$~Pa \\
+Electron density range & $1.10\times10^{8}$--$7.44\times10^{10}$~cm$^{-3}$ \\
+Number of unique $n_e$ values & 1597 \\
+Electron temperature range & 1.01--15.00~eV \\
+H$^+$ fraction range & 15.47--28.61\% \\
+\hline
+\end{tabular}
+\label{tab:dataset}
+\end{table}
+
+\section{Physics-regularized neural-network surrogate}
+
+\subsection{Inputs, outputs, and architecture}
+
+The surrogate takes two inputs, $P_{\rm mw}$ and $\log_{10}p$, and predicts five output quantities:
+\begin{equation}
+[\log_{10} n_e,\log_{10} n_{\rm H^+},\log_{10} n_{\rm H_2^+},\log_{10} n_{\rm H_3^+},T_e].
+\end{equation}
+The logarithmic transformation is used for density variables because the densities span several orders of magnitude. The input and output variables are standardized using the mean and variance of the training set. The neural network consists of four hidden layers with 128 neurons per layer and uses the hyperbolic-tangent activation function. The Adam optimizer is used with an initial learning rate of $10^{-3}$, a batch size of 256, and 1500 training epochs. The learning rate is reduced by a factor of 0.5 halfway through training.
+
+\subsection{Physics-regularized loss}
+
+The training loss is defined as
+\begin{equation}
+\mathcal{L}=\mathcal{L}_{\rm data}
++\lambda_{\rm phys}(\mathcal{L}_{\rm ion}+\eta\mathcal{L}_{\rm qn}),
+\end{equation}
+where $\mathcal{L}_{\rm data}$ is the mean-squared error between the network output and the global-model solution in the standardized space. The ionization-balance residual follows the steady-state relation used in the 0D model,
+\begin{equation}
+(\alpha_{\rm iz,H}+\alpha_{\rm iz,H_2})n_0 = \frac{u_{\rm B}}{L},
+\end{equation}
+where $\alpha_{\rm iz,H}$ and $\alpha_{\rm iz,H_2}$ are ionization rate coefficients, $n_0$ is the neutral density, $u_{\rm B}$ is the Bohm velocity, and $L$ is the effective diffusion length. The corresponding normalized residual is
+\begin{equation}
+\mathcal{L}_{\rm ion}
+=\frac{1}{N}\sum_{i=1}^{N}
+\left[
+\frac{(\alpha_{\rm iz,H}+\alpha_{\rm iz,H_2})n_0-u_{\rm B}/L}
+{u_{\rm B}/L+\epsilon}
+\right]^2.
+\end{equation}
+The quasi-neutrality residual is
+\begin{equation}
+\mathcal{L}_{\rm qn}
+=\frac{1}{N}\sum_{i=1}^{N}
+\left[
+\frac{
+n_e-(n_{\rm H^+}+n_{\rm H_2^+}+n_{\rm H_3^+})
+}{
+n_e+\epsilon
+}
+\right]^2.
+\end{equation}
+The quasi-neutrality weight is fixed at $\eta=0.1$. The value of $\lambda_{\rm phys}$ is determined by ablation and is not assumed a priori. Because both residuals are derived from the same 0D model used to generate the training data, they are treated as internal consistency constraints rather than independent physical validation.
+
+\section{Results and discussion}
+
+\subsection{Ablation of the physics-regularization weight}
+
+The physics-regularization weight was varied over $\lambda_{\rm phys}=0$, $10^{-4}$, $10^{-3}$, $10^{-2}$, $10^{-1}$, and 1. Table~\ref{tab:lambda} lists the test-set results. The lowest H$^+$-fraction MAE is obtained at $\lambda_{\rm phys}=10^{-4}$, but its improvement relative to the data-only network is only $4.4\times10^{-5}$ percentage points. Therefore, the effect of the present physics regularization is marginal in random interpolation tests. Larger $\lambda_{\rm phys}$ values tend to degrade the data-fitting accuracy, particularly for the electron-temperature prediction.
+
+\begin{table}
+\caption{Ablation of the physics-regularization weight. H$^+$ errors are given in percentage points (pp).}
+\centering
+\begin{tabular}{c c c c c}
+\hline
+$\lambda_{\rm phys}$ & $T_e$ RMSE (eV) & H$^+$ MAE (pp) & H$^+$ RMSE (pp) & H$^+$ $R^2$ \\
+\hline
+0 & 0.0106 & 0.0772 & 0.1161 & 0.99798 \\
+$10^{-4}$ & 0.0107 & 0.0772 & 0.1161 & 0.99798 \\
+$10^{-3}$ & 0.0125 & 0.0801 & 0.1199 & 0.99784 \\
+$10^{-2}$ & 0.0127 & 0.0869 & 0.1222 & 0.99776 \\
+$10^{-1}$ & 0.0140 & 0.0885 & 0.1230 & 0.99773 \\
+1 & 0.0757 & 0.0853 & 0.1190 & 0.99788 \\
+\hline
+\end{tabular}
+\label{tab:lambda}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=0.8\textwidth]{fig_lambda_ablation_fHp_qn.png}
+\caption{Effect of the physics-regularization weight on H$^+$-fraction error and quasi-neutrality residual. The selected value is $\lambda_{\rm phys}=10^{-4}$ because it gives the lowest H$^+$ MAE while avoiding the data-fitting degradation observed at larger weights.}
+\label{fig:lambda}
+\end{figure}
+
+\begin{figure}
+\centering
+\includegraphics[width=0.9\textwidth]{fig2_loss_decomposition.png}
+\caption{Loss decomposition for the selected physics-regularized neural network with $\lambda_{\rm phys}=10^{-4}$. The residual terms are used as weak internal consistency penalties rather than as independent validation metrics.}
+\label{fig:loss_decomp}
+\end{figure}
+
+\subsection{Baseline comparison under random interpolation}
+
+The neural-network surrogates were compared with ridge regression, elastic net, support vector regression with an RBF kernel, random forest, and gradient boosting. The same training and test split was used for all models. Table~\ref{tab:baseline} summarizes the results. SVR and random forest achieve the lowest H$^+$-fraction MAE values in the random interpolation test. The data-only and physics-regularized neural networks are competitive but do not outperform all conventional regressors. This result is important because it indicates that the physics-regularized neural network should not be presented as universally superior. Its main advantage is that it provides a smooth, differentiable, and batch-efficient surrogate that can be coupled to optimization workflows.
+
+\begin{table}
+\caption{Baseline comparison on the random test set. H$^+$ errors are given in percentage points (pp).}
+\centering
+\begin{tabular}{l c c c c}
+\hline
+Model & $\log_{10}n_e$ RMSE & $T_e$ RMSE (eV) & H$^+$ MAE (pp) & H$^+$ $R^2$ \\
+\hline
+Ridge & 0.2201 & 0.0029 & 1.6170 & 0.3542 \\
+ElasticNet & 0.2201 & 0.0004 & 1.6171 & 0.3542 \\
+SVR-RBF & 0.0691 & 0.0241 & 0.0615 & 0.9967 \\
+Random forest & 0.0401 & 0.1532 & 0.0697 & 0.9944 \\
+Gradient boosting & 0.0370 & 0.0316 & 0.6830 & 0.8252 \\
+Data-only NN & 0.0087 & 0.0106 & 0.0772 & 0.9980 \\
+Physics-regularized NN & 0.0106 & 0.0159 & 0.0788 & 0.9982 \\
+\hline
+\end{tabular}
+\label{tab:baseline}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=0.8\textwidth]{fig_baseline_fHp_error.png}
+\caption{H$^+$-fraction MAE for conventional regressors and neural-network surrogates in the random interpolation test. SVR and random forest provide the lowest MAE, while the neural-network surrogates remain comparable.}
+\label{fig:baseline}
+\end{figure}
+
+\subsection{Sparse-data performance}
+
+To assess performance under reduced training data, the training set was subsampled to 5\%, 10\%, 20\%, and 50\% of the full training set. The validation and test sets were kept fixed. Table~\ref{tab:sparse} gives the mean and standard deviation over repeated subsampling runs. The physics-regularized network gives nearly the same error as the data-only network at 5\%, 10\%, and 50\% training fractions, and gives a modest improvement at 20\%. Thus, the sparse-data result does not support a claim of strong or systematic improvement from the physics residual. It instead suggests a weak stabilizing effect.
+
+\begin{table}
+\caption{Sparse-data performance. H$^+$ MAE is given as mean $\pm$ standard deviation in percentage points.}
+\centering
+\begin{tabular}{c l c c}
+\hline
+Training fraction & Model & Training samples & H$^+$ MAE (pp) \\
+\hline
+5\% & Data-only NN & 70 & $0.3575\pm0.0675$ \\
+5\% & Physics-regularized NN & 70 & $0.3564\pm0.0656$ \\
+10\% & Data-only NN & 140 & $0.3604\pm0.0644$ \\
+10\% & Physics-regularized NN & 140 & $0.3607\pm0.0645$ \\
+20\% & Data-only NN & 280 & $0.2317\pm0.0445$ \\
+20\% & Physics-regularized NN & 280 & $0.2042\pm0.0321$ \\
+50\% & Data-only NN & 700 & $0.1233\pm0.0246$ \\
+50\% & Physics-regularized NN & 700 & $0.1237\pm0.0239$ \\
+\hline
+\end{tabular}
+\label{tab:sparse}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=0.8\textwidth]{fig_sparse_fHp_error.png}
+\caption{Sparse-data H$^+$-fraction error for the data-only and physics-regularized neural networks. The improvement from physics regularization is modest and is most visible at the 20\% training fraction.}
+\label{fig:sparse}
+\end{figure}
+
+\subsection{Holdout and boundary generalization}
+
+In addition to random interpolation, four holdout tests were performed: low pressure, high pressure, high power, and boundary regions. Table~\ref{tab:holdout} summarizes the H$^+$-fraction MAE. The neural-network models generalize better than random forest and gradient boosting in the low-pressure, high-pressure, and boundary holdout cases. In the high-power holdout case, however, random forest remains the best model. The physics-regularized neural network is only marginally different from the data-only network in all four holdout cases. This again suggests that the current residual penalties provide weak regularization rather than a strong accuracy improvement.
+
+\subsection{Physical interpretation of the ion-fraction trends}
+
+The predicted ion-fraction trends can be interpreted from the dominant reaction pathways in the hydrogen global model. The H$^+$ fraction is mainly controlled by the competition among direct atomic ionization, molecular ionization, dissociative ionization, ion--molecule conversion, and loss processes. Electron-impact ionization of H atoms contributes directly to H$^+$ production, whereas molecular ionization of H$_2$ first produces H$_2^+$. The subsequent ion--molecule reaction
+\begin{equation}
+{\rm H_2^+ + H_2 \rightarrow H_3^+ + H}
+\end{equation}
+converts H$_2^+$ into H$_3^+$ and becomes more effective when the neutral H$_2$ density is high. Therefore, pressure can promote molecular-ion conversion while also modifying the electron temperature and the dissociation degree.
+
+At lower pressure, the neutral density is reduced and the probability of H$_2^+$ conversion to H$_3^+$ is lower. Under these conditions, a larger fraction of the positive ion population can remain in the H$^+$ channel, especially when the electron temperature and dissociation degree are sufficient to support atomic hydrogen production and ionization. At higher pressure, ion--molecule conversion and collisional loss channels become more important, which can increase the molecular-ion contribution and reduce the relative H$^+$ fraction. The pressure dependence therefore reflects a balance between enhanced collision frequency, molecular-ion formation, electron-temperature variation, and wall-related recombination effects.
+
+Microwave power affects the ion composition through the absorbed power density and the resulting electron-density estimate. Increasing the absorbed power generally increases the plasma density and enhances electron-impact reaction rates. However, in the present reduced model, the electron density is limited by the 2.45~GHz cutoff density, and the electron temperature follows the empirical pressure-dependent relation of the reference global model. Consequently, the H$^+$ fraction does not increase monotonically with power alone; it is determined by the coupled response of density, temperature, dissociation, molecular-ion conversion, ambipolar diffusion loss, and wall recombination.
+
+The response-surface and error-map results also show that the high-H$^+$ region is close to the high-pressure boundary of the scanned domain. This indicates that the surrogate can be useful for locating promising operating regions, but it also reinforces the need for reference-model or experimental verification near boundaries. The optimized conditions should therefore be interpreted as high-H$^+$ candidates within the prescribed 0D-model parameter space, rather than as experimentally confirmed global optima.
+
+\begin{table}
+\caption{Holdout-test H$^+$-fraction MAE in percentage points.}
+\centering
+\begin{tabular}{l c c c c}
+\hline
+Holdout case & Random forest & Gradient boosting & Data-only NN & Physics-reg. NN \\
+\hline
+Low pressure & 1.2050 & 1.1210 & 0.5177 & 0.5128 \\
+High pressure & 3.2456 & 3.5654 & 1.3248 & 1.3222 \\
+High power & 0.0550 & 0.2927 & 0.1376 & 0.1374 \\
+Boundary & 1.2626 & 1.3347 & 0.6309 & 0.6309 \\
+\hline
+\end{tabular}
+\label{tab:holdout}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=0.8\textwidth]{fig_holdout_errors.png}
+\caption{H$^+$-fraction MAE in the holdout tests. Neural-network models improve over tree models in the pressure and boundary holdouts but not in the high-power holdout.}
+\label{fig:holdout}
+\end{figure}
+
+\begin{figure}
+\centering
+\includegraphics[width=0.8\textwidth]{fig_error_map_fHp.png}
+\caption{Absolute H$^+$-fraction error map for the physics-regularized neural-network surrogate. The largest errors occur near parameter-space boundaries, motivating global-model verification of optimization candidates.}
+\label{fig:error_map}
+\end{figure}
+
+
+\section{Surrogate-assisted Bayesian optimization}
+
+\subsection{Optimization setup and global-model verification}
+
+The trained neural-network surrogate was used as an objective-function evaluator in Bayesian optimization. The objective was to maximize
+\begin{equation}
+f_{\rm H^+}=\frac{n_{\rm H^+}}{n_{\rm H^+}+n_{\rm H_2^+}+n_{\rm H_3^+}}.
+\end{equation}
+The optimization variables were $P_{\rm mw}$ and $p$ over the same range used for dataset generation. A Gaussian-process optimizer with expected improvement was used. The purpose of Bayesian optimization in this work is to guide the search toward high-H$^+$ regions and reduce the number of candidate evaluations. Because the surrogate may have non-negligible error near parameter-space boundaries, optimized candidates were re-evaluated using the reference 0D global model before physical interpretation.
+
+Figure~\ref{fig:surrogate_response} shows the surrogate-predicted H$^+$-fraction response surface over the studied operating range. The high-H$^+$ region is located close to the high-pressure boundary, where the error map in Fig.~\ref{fig:error_map} also indicates larger surrogate errors. Therefore, the response surface is used only to guide candidate selection, while the final candidate values are checked against the reference global model.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.9\textwidth]{fig_surrogate_response_bo_point.png}
+\caption{Surrogate-predicted H$^+$-fraction response surface over the studied operating range. The Bayesian-optimization candidate is marked, while the global-model grid-best point is reported separately in Table~\ref{tab:bo_verify}. Because the surrogate may overestimate the H$^+$ fraction near the high-pressure boundary, optimized candidates are re-evaluated using the reference 0D global model.}
+\label{fig:surrogate_response}
+\end{figure}
+
+Table~\ref{tab:bo_verify} lists representative verification points. The Bayesian-optimization point found in the seed-42 run is located at $P_{\rm mw}=4.50$~W and $p=9.88\times10^{-3}$~Pa. The surrogate predicts $f_{\rm H^+}=29.98\%$, whereas the reference global model gives $28.06\%$. The surrogate-grid best at $P_{\rm mw}=1$~W and $p=10^{-2}$~Pa is also overestimated. The best global-model grid value is obtained at $P_{\rm mw}=15.07$~W and $p=10^{-2}$~Pa, with $f_{\rm H^+}=28.67\%$. These results indicate that Bayesian optimization correctly identifies a high-H$^+$ pressure region but that the final operating point must be validated by the reference global model.
+
+\begin{table}[!htbp]
+\caption{Surrogate optimization candidates re-evaluated using the reference global model.}
+\centering
+\begin{tabular}{l c c c c}
+\hline
+Point & $P_{\rm mw}$ (W) & $p$ (Pa) & Surrogate H$^+$ (\%) & Global-model H$^+$ (\%) \\
+\hline
+BO seed-42 suggested & 4.50 & $9.88\times10^{-3}$ & 29.98 & 28.06 \\
+Reference upper-power point & 200.0 & $3.54\times10^{-4}$ & 15.77 & 16.03 \\
+Surrogate-grid best & 1.00 & $1.00\times10^{-2}$ & 30.52 & 28.40 \\
+Global-model grid best & 15.07 & $1.00\times10^{-2}$ & 29.20 & 28.67 \\
+\hline
+\end{tabular}
+\label{tab:bo_verify}
+\end{table}
+
+Figure~\ref{fig:bo_verify} additionally includes several neighboring points around the Bayesian-optimization candidate to illustrate the local surrogate--global-model discrepancy.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.8\textwidth]{fig_bo_verification.png}
+\caption{Verification of surrogate-optimized candidates using the reference 0D global model. The surrogate tends to overestimate H$^+$ near the high-pressure boundary, so global-model re-evaluation is required before interpreting optimized candidates.}
+\label{fig:bo_verify}
+\end{figure}
+
+\subsection{Comparison with random search}
+
+Bayesian optimization was compared with random search under a fixed budget of 100 evaluations, repeated over five independent runs. Table~\ref{tab:bo_compare} shows that Bayesian optimization reaches a higher mean best H$^+$ fraction than random search at all tested budgets. At 100 evaluations, Bayesian optimization gives $30.07\pm0.30\%$ in the surrogate objective, whereas random search gives $27.12\pm0.80\%$. This comparison is performed on the surrogate objective; the preceding global-model verification remains necessary for final physical interpretation.
+
+\begin{table}[!htbp]
+\caption{Optimization comparison on the surrogate objective. Values are mean $\pm$ standard deviation over five runs.}
+\centering
+\begin{tabular}{c c c}
+\hline
+Evaluations & Bayesian optimization H$^+$ (\%) & Random search H$^+$ (\%) \\
+\hline
+10 & $22.55\pm3.59$ & $22.16\pm4.06$ \\
+20 & $26.56\pm2.98$ & $23.69\pm2.76$ \\
+50 & $29.35\pm0.51$ & $25.73\pm1.59$ \\
+100 & $30.07\pm0.30$ & $27.12\pm0.80$ \\
+\hline
+\end{tabular}
+\label{tab:bo_compare}
+\end{table}
+
+\FloatBarrier
+\section{Runtime benchmark}
+
+The runtime of the Python implementation of the 0D global model and the neural-network forward pass was measured on CPU. The single-point global-model evaluation is very lightweight in the present implementation, taking 0.0174~ms per sample, whereas a single neural-network inference takes 0.0710~ms per sample. Therefore, the neural network does not provide a single-point speedup. However, batched inference substantially reduces the per-sample cost, reaching 0.00062~ms at batch size 1000 and 0.00050~ms at batch size 10000. This corresponds to approximately 28--35$\times$ acceleration relative to the looped global-model evaluation. The acceleration is therefore a batch-inference advantage rather than a multi-order-of-magnitude single-point speedup.
+
+\begin{table}[!htbp]
+\caption{Runtime benchmark on CPU.}
+\centering
+\begin{tabular}{l c c c}
+\hline
+Method & Batch size & Time per sample (ms) & Speedup vs. global model \\
+\hline
+0D global model & 1 & 0.0174 & 1.0 \\
+NN inference & 1 & 0.0710 & 0.25 \\
+NN inference & 100 & 0.00151 & 11.54 \\
+NN inference & 1000 & 0.00062 & 27.98 \\
+NN inference & 10000 & 0.00050 & 35.07 \\
+\hline
+\end{tabular}
+\label{tab:runtime}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.8\textwidth]{fig_runtime_benchmark.png}
+\caption{Runtime benchmark for the 0D global-model solver and neural-network inference. The neural network is slower for single-point evaluation but faster for large-batch inference.}
+\label{fig:runtime}
+\end{figure}
+
+\FloatBarrier
+\section{Limitations}
+
+Several limitations should be emphasized. First, all training and testing data in this work are generated from a 0D global model. The present results therefore evaluate how accurately the surrogate reproduces and optimizes this synthetic model. Experimental calibration is required before applying the surrogate to quantitative prediction or operation of a real ECR ion source.
+
+Second, the effective absorbed-power coefficient $\eta_{\rm abs}=0.03$ is a modeling parameter introduced in the absorbed-power-balance estimate. Although this treatment restores the parameter dependence of the electron density, the coefficient is not obtained from direct microwave-coupling measurements. The predicted electron-density range, ion-fraction response surface, and optimized operating region should therefore be understood as conditional on this assumed effective coefficient. A sensitivity analysis of $\eta_{\rm abs}$ and calibration against measured electron densities or ion fractions will be needed in future work.
+
+Third, the physical residuals used in the loss function are derived from the same global-model structure that generates the data. They therefore provide internal consistency penalties rather than independent external constraints. This explains why the physics-regularized network provides weak stabilization rather than systematic accuracy improvement.
+
+Finally, the present input space contains only microwave power and gas pressure. Additional variables such as wall material, magnetic-field configuration, extraction voltage, and microwave-coupling conditions should be included in future extensions. The optimized high-H$^+$ region is also close to the high-pressure boundary of the scanned range, where surrogate overestimation is visible. This motivates reference-model or experimental verification of surrogate-proposed optima.
+
+\section{Conclusion}
+
+A physics-regularized neural-network surrogate was developed for a synthetic 0D global model of a 2.45~GHz ECR hydrogen ion source. The electron density was estimated using an absorbed-power balance with an assumed effective coefficient $\eta_{\rm abs}=0.03$ and the 2.45~GHz cutoff density, restoring parameter dependence over the scanned operating space. The final dataset contains 2000 samples over $P_{\rm mw}=1$--200~W and $p=10^{-4}$--$10^{-2}$~Pa, with an H$^+$ fraction range of 15.47--28.61\%.
+
+The $\lambda_{\rm phys}$ ablation study showed that $\lambda_{\rm phys}=10^{-4}$ gives the lowest H$^+$-fraction MAE, but the improvement over the data-only network is marginal. Baseline comparison showed that SVR and random forest slightly outperform the neural-network surrogates in random interpolation, while the neural networks are competitive and provide a differentiable surrogate for optimization. Sparse-data and holdout tests indicate that physics regularization provides weak stabilization rather than a systematic accuracy gain. Bayesian optimization identifies a high-H$^+$ region, but surrogate predictions near the boundary are overestimated and must be verified with the reference global model. The best global-model grid value is $f_{\rm H^+}=28.67\%$ at $P_{\rm mw}=15.07$~W and $p=10^{-2}$~Pa. Runtime benchmarking shows that single-point neural-network inference is not faster than the lightweight global-model solver, whereas batched inference gives approximately 28--35$\times$ acceleration.
+
+These results support the use of neural-network surrogates for rapid batch scanning and surrogate-assisted optimization of 0D global models. Future work will focus on experimental calibration, uncertainty quantification, and extension to additional control variables relevant to ECR ion-source operation, including wall material, magnetic-field configuration, extraction voltage, and microwave-coupling conditions.
+
+\ack{The author thanks the members of the research group for helpful discussions.}
+
+\funding{This research received no external funding.}
+
+\data{The data-generation scripts, processed synthetic dataset, train/validation/test split indices, neural-network training scripts, hyperparameter-scan results, Bayesian-optimization scripts, and plotting scripts have been organized and can be provided as supplementary material or made available from the corresponding author upon reasonable request.}
+
+
+
+\begin{thebibliography}{99}
+
+\bibitem{Gobin2002}
+R.~Gobin, P.-Y.~Beauvais, D.~Bogard, \textit{et al.},
+``High intensity ECR ion source developments at CEA/Saclay,''
+\textit{Rev. Sci. Instrum.}, vol.~73, no.~2, pp.~922--924, 2002.
+
+\bibitem{Celona2000}
+L.~Celona, G.~Ciavola, S.~Gammino, \textit{et al.},
+``TRIPS: The high intensity proton source for the TRASCO project,''
+\textit{Rev. Sci. Instrum.}, vol.~71, no.~2, pp.~771--773, 2000.
+
+\bibitem{Kewlani2024}
+H.~M.~Kewlani, S.~H.~Gharat, P.~Roychowdhury, B.~Dikshit, and R.~Kumar,
+``An experimental investigation of the proton fraction in a three electrode 2.45~GHz ECR ion source,''
+\textit{J. Instrum.}, vol.~19, no.~01, p.~T01006, 2024.
+
+\bibitem{Peng2019}
+S.~Peng, W.~Wu, H.~Ren, \textit{et al.},
+``Possibility of generating H$^+$, or H$_2^+$, or H$_3^+$ dominated ion beams with a 2.45~GHz permanent magnet ECR ion source,''
+\textit{Rev. Sci. Instrum.}, vol.~90, no.~12, pp.~123305, 2019.
+
+\bibitem{Wu2020}
+W.~Wu, A.~Zhang, S.~Peng, \textit{et al.},
+``A global model of 2.45~GHz ECR ion sources for high intensity H$^+$, H$_2^+$ and H$_3^+$ beams,''
+\textit{Vacuum}, vol.~182, p.~109704, 2020.
+
+\bibitem{Roychowdhury2017}
+P.~Roychowdhury, L.~Mishra, H.~Kewlani, and S.~Gharat,
+``Hydrogen plasma characterization at low pressure in 2.45~GHz electron cyclotron resonance proton ion source,''
+\textit{IEEE Trans. Plasma Sci.}, vol.~45, no.~4, pp.~665--671, 2017.
+
+\bibitem{Choe2024}
+M.~Asadi~Aghbolaghi and F.~Abbasi~Davani,
+``Characterization of hydrogen plasma bulk in 2.45~GHz ECR ion source,''
+\textit{Int. J. Hydrogen Energy}, vol.~64, pp.~406--414, 2024.
+
+\bibitem{Raissi2019}
+M.~Raissi, P.~Perdikaris, and G.~E.~Karniadakis,
+``Physics-informed neural networks: A deep learning framework for solving forward and inverse problems involving nonlinear partial differential equations,''
+\textit{J. Comput. Phys.}, vol.~378, pp.~686--707, 2019.
+
+\bibitem{Kawaguchi2020}
+S.~Kawaguchi, K.~Takahashi, H.~Ohkama, and K.~Satoh,
+``Deep learning for solving the Boltzmann equation of electrons in weakly ionized plasma,''
+\textit{Plasma Sources Sci. Technol.}, vol.~29, no.~2, pp.~025021, 2020.
+
+\bibitem{Zhong2022}
+L.~Zhong, B.~Wu, and Y.~Wang,
+``Low-temperature plasma simulation based on physics-informed neural networks: frameworks and preliminary applications,''
+\textit{Phys. Fluids}, vol.~34, no.~8, pp.~087116, 2022.
+
+\bibitem{Wu2023}
+B.~Wu,
+``Numerical study of the Boltzmann equation based on deep learning,''
+M.S. thesis, Southeast University, 2023 (in Chinese).
+
+\bibitem{Kwon2024}
+H.~Kwon, E.~Kim, S.~Cho, D.-C.~Kwon, H.-H.~Choe, and M.~Choi,
+``Plasma-simulation physics informed neural networks (PS-PINNs) for global discharge models,''
+\textit{East Asian J. Appl. Math.}, vol.~14, no.~3, pp.~636--656, 2024.
+
+\bibitem{Fang2024}
+Z.~Fang, Y.-Q.~Pan, D.~Dai, and J.-B.~Zhang,
+``Physics-informed neural networks based on source term decoupled and its application in discharge plasma simulation,''
+\textit{Acta Phys. Sin.}, vol.~73, no.~14, pp.~145201, 2024.
+
+\bibitem{Li2025}
+W.~Li, Z.~Zhao, and Y.~Zhang,
+``Solving inverse problems of low-temperature plasmas by physics-informed neural networks,''
+\textit{Acta Phys. Sin.}, vol.~74, no.~23, pp.~235207, 2025.
+
+\bibitem{Bao2025}
+S.~Bao, J.~Liu, F.~Zhu, \textit{et al.},
+``Accelerated field solver for PIC/MCC simulations via physics-informed neural networks,''
+\textit{Plasma Sci. Technol.}, vol.~27, no.~12, p.~125501, 2025.
+
+
+\bibitem{Bonzanini2023}
+A.~D.~Bonzanini, K.~Shao, D.~B.~Graves, S.~Hamaguchi, and A.~Mesbah,
+``Foundations of machine learning for low-temperature plasmas: methods and case studies,''
+\textit{Plasma Sources Sci. Technol.}, vol.~32, no.~2, pp.~024003, 2023.
+
+\bibitem{Zhao2025}
+Y.~Zhao, W.~Chen, Z.~Miao, J.~Liu, S.~Gao, H.~Yang, G.~Shi, and X.~Zhou,
+``Deep neural network-assisted radio frequency inductively coupled plasma discharge simulation,''
+\textit{Plasma Sources Sci. Technol.}, vol.~34, no.~6, pp.~065004, 2025.
+
+\bibitem{Zhang2023}
+B.~Zhang, G.~Cai, H.~Weng, W.~Wang, L.~Liu, and B.~He,
+``Physics-informed neural networks for solving forward and inverse Vlasov--Poisson equation via fully kinetic simulation,''
+\textit{Mach. Learn.: Sci. Technol.}, vol.~4, no.~4, pp.~045015, 2023.
+
+\bibitem{Morita2022}
+Y.~Morita, M.~Fukuda, H.~Kanda, T.~Washio, and T.~Yorita,
+``Developments of control system for ion source using machine learning,''
+\textit{J. Phys.: Conf. Ser.}, vol.~2244, p.~012105, 2022.
+
+\bibitem{Shah2023}
+R.~Shah, \textit{et al.},
+``Bayesian optimization for design of high-repetition-rate laser-driven muon source,''
+\textit{Front. Phys.}, vol.~11, pp.~1233733, 2023.
+
+\bibitem{Lv2025}
+J.~Lv and L.~Zhong,
+``PaRO-DeepONet: a particle-informed reduced-order deep operator network for Poisson solver in PIC simulations,''
+\textit{arXiv preprint arXiv:2504.19065}, 2025.
+
+\end{thebibliography}
+
+\end{document}

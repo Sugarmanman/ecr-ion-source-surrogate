@@ -1,0 +1,27 @@
+import numpy as np
+import pandas as pd
+from ode_model.rhs import global_model_steady
+from scipy.stats import qmc
+
+def generate_dataset(n_samples=2000):
+    P_mw_range = [1, 200]
+    p_gas_range = [1e-4, 1e-2]   # Pa
+
+    # 拉丁超立方采样
+    sampler = qmc.LatinHypercube(d=2, seed=42)
+    sample = sampler.random(n=n_samples)
+    P_samples = sample[:,0] * (P_mw_range[1] - P_mw_range[0]) + P_mw_range[0]
+    p_samples = 10**(sample[:,1] * (np.log10(p_gas_range[1]) - np.log10(p_gas_range[0])) + np.log10(p_gas_range[0]))
+
+    data = []
+    for i, (P, p) in enumerate(zip(P_samples, p_samples)):
+        ne, nHp, nH2p, nH3p, Te = global_model_steady(P, p)
+        if ne > 0 and Te > 0:
+            data.append([P, p, ne, nHp, nH2p, nH3p, Te])
+        else:
+            print(f'跳过 样本{i}: ne={ne}, Te={Te}')
+
+    print(f"成功生成 {len(data)} 组数据")
+    df = pd.DataFrame(data, columns=['P_mw','p_gas','ne','nHp','nH2p','nH3p','Te'])
+    df.to_csv('data/dataset.csv', index=False)
+    print("数据集保存至 data/dataset.csv")

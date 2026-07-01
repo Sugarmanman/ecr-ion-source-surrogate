@@ -1,0 +1,2 @@
+source_dataset,original_rows,clean_rows,removed_rows,train_rows,validation_rows,test_rows,split_ratio,random_seed,P_mw_min_W,P_mw_max_W,p_min_Pa,p_max_Pa,ne_min,ne_max,ne_unique_count,Te_min_eV,Te_max_eV,fHp_min,fHp_max
+/mnt/data/ecr-ion-source-surrogate-github/ECR_PINN_Project/data/dataset.csv,2000,2000,0,1400,300,300,70:15:15,42,1.0293399683730775,199.9789286697351,0.0001000995363245,0.0099828343897623,110152896.80236892,74431000000.00002,1597,1.0052229348901065,14.996975539613,0.15469307004370944,0.28610276532128665

@@ -1,0 +1,80 @@
+"""
+Step 1: Prepare clean ECR global-model dataset and non-overlapping train/validation/test split.
+Run from package root:
+    python scripts/01_prepare_dataset.py
+Outputs are written to results/.
+"""
+from pathlib import Path
+import json
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+
+ROOT = Path(__file__).resolve().parents[1]
+RESULTS = ROOT / 'results'
+RESULTS.mkdir(exist_ok=True)
+SEED = 42
+
+# Prefer the original project dataset. Fall back to package-level copy.
+candidates = [
+    ROOT / 'ECR_PINN_Project' / 'data' / 'dataset.csv',
+    ROOT / 'data_dataset_original.csv',
+]
+for c in candidates:
+    if c.exists():
+        DATA = c
+        break
+else:
+    raise FileNotFoundError('Cannot find original dataset.csv. Expected ECR_PINN_Project/data/dataset.csv')
+
+raw = pd.read_csv(DATA)
+# Normalize column names used in the uploaded project.
+raw = raw.rename(columns={'p_gas':'p'})
+required = ['P_mw','p','ne','nHp','nH2p','nH3p','Te']
+missing = [c for c in required if c not in raw.columns]
+if missing:
+    raise ValueError(f'Missing required columns: {missing}. Columns found: {list(raw.columns)}')
+
+df = raw[required].copy()
+for c in required:
+    df[c] = pd.to_numeric(df[c], errors='coerce')
+original_rows = len(df)
+df = df.dropna()
+for c in required:
+    df = df[df[c] > 0]
+
+df['fHp'] = df['nHp'] / (df['nHp'] + df['nH2p'] + df['nH3p'] + 1e-30)
+
+train, tmp = train_test_split(df, test_size=0.30, random_state=SEED, shuffle=True)
+val, test = train_test_split(tmp, test_size=0.50, random_state=SEED, shuffle=True)
+
+df.to_csv(RESULTS / 'dataset_global_clean.csv', index=False)
+train.to_csv(RESULTS / 'train_set.csv', index=False)
+val.to_csv(RESULTS / 'val_set.csv', index=False)
+test.to_csv(RESULTS / 'test_set.csv', index=False)
+
+quality = {
+    'source_dataset': str(DATA),
+    'original_rows': int(original_rows),
+    'clean_rows': int(len(df)),
+    'removed_rows': int(original_rows - len(df)),
+    'train_rows': int(len(train)),
+    'validation_rows': int(len(val)),
+    'test_rows': int(len(test)),
+    'split_ratio': '70:15:15',
+    'random_seed': SEED,
+    'P_mw_min_W': float(df['P_mw'].min()),
+    'P_mw_max_W': float(df['P_mw'].max()),
+    'p_min_Pa': float(df['p'].min()),
+    'p_max_Pa': float(df['p'].max()),
+    'ne_min': float(df['ne'].min()),
+    'ne_max': float(df['ne'].max()),
+    'ne_unique_count': int(df['ne'].nunique()),
+    'Te_min_eV': float(df['Te'].min()),
+    'Te_max_eV': float(df['Te'].max()),
+    'fHp_min': float(df['fHp'].min()),
+    'fHp_max': float(df['fHp'].max()),
+}
+pd.DataFrame([quality]).to_csv(RESULTS / 'dataset_quality_report.csv', index=False)
+(RESULTS / 'dataset_quality_report.json').write_text(json.dumps(quality, indent=2), encoding='utf-8')
+print(pd.DataFrame([quality]).to_string(index=False))
